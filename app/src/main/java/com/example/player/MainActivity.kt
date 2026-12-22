@@ -1,374 +1,301 @@
 package com.example.player
 
+import android.Manifest
+import android.content.ContentUris
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.MusicNote
-import androidx.compose.material.icons.rounded.Pause
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.palette.graphics.Palette
 import coil.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaTypeOrNull
-import okhttp3.OkHttpClient
-import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONArray
-import org.schabi.newpipe.extractor.NewPipe
-import org.schabi.newpipe.extractor.ServiceList
-import org.schabi.newpipe.extractor.downloader.Downloader
-import org.schabi.newpipe.extractor.downloader.Request
-import org.schabi.newpipe.extractor.downloader.Response
-import org.schabi.newpipe.extractor.stream.StreamInfo
-import org.schabi.newpipe.extractor.stream.StreamInfoItem
-import java.net.URLEncoder
-import java.util.concurrent.TimeUnit
 
-data class Track(
+data class LocalTrack(
+    val id: Long,
     val title: String,
     val artist: String,
-    val url: String,
-    val coverUrl: String
+    val durationMs: Long,
+    val uri: Uri,
+    val albumArtUri: Uri
 )
 
-class OkHttpDownloader : Downloader() {
-    private val client = OkHttpClient.Builder()
-        .readTimeout(30, TimeUnit.SECONDS)
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .build()
-
-    override fun execute(request: Request): Response {
-        val body = request.dataToSend()?.toRequestBody("application/json".toMediaTypeOrNull())
-        val builder = okhttp3.Request.Builder()
-            .url(request.url())
-            .method(request.httpMethod(), body)
-            .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-
-        request.headers().forEach { (key, values) ->
-            values.forEach { value ->
-                builder.addHeader(key, value)
-            }
-        }
-
-        val response = client.newCall(builder.build()).execute()
-        val responseBody = response.body?.string() ?: ""
-        return Response(
-            response.code,
-            response.message,
-            response.headers.toMultimap(),
-            responseBody,
-            response.request.url.toString()
-        )
-    }
-}
-
 class MainActivity : ComponentActivity() {
+    private var exoPlayer: ExoPlayer? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        try {
-            NewPipe.init(OkHttpDownloader())
-        } catch (_: Exception) {
-        }
+        exoPlayer = ExoPlayer.Builder(this).build()
 
         setContent {
-            MaterialTheme(
-                colorScheme = darkColorScheme(
-                    background = Color(0xFF0E0E12),
-                    surface = Color(0xFF181820),
-                    primary = Color(0xFF9C7AFF)
-                )
-            ) {
-                Surface(
-                    modifier = Modifier.fillMaxSize(),
-                    color = Color(0xFF0E0E12)
-                ) {
-                    MusicPlayerApp()
+            MaterialTheme(colorScheme = darkColorScheme(background = Color.Black)) {
+                Surface(modifier = Modifier.fillMaxSize(), color = Color.Black) {
+                    MusicPlayerApp(player = exoPlayer!!)
                 }
             }
         }
     }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        exoPlayer?.release()
+        exoPlayer = null
+    }
 }
 
 @Composable
-fun MusicPlayerApp() {
+fun MusicPlayerApp(player: ExoPlayer) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val focusManager = LocalFocusManager.current
-    val player = remember { ExoPlayer.Builder(context).build() }
+    val requiredPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        Manifest.permission.READ_MEDIA_AUDIO
+    } else {
+        Manifest.permission.READ_EXTERNAL_STORAGE
+    }
 
-    var searchQuery by remember { mutableStateOf("") }
-    var searchResults by remember { mutableStateOf<List<Track>>(emptyList()) }
-    var relatedTracks by remember { mutableStateOf<List<Track>>(emptyList()) }
-    var currentTrack by remember { mutableStateOf<Track?>(null) }
-    var lyrics by remember { mutableStateOf("выбери трек чтобы подгрузить текст") }
-    var activeTab by remember { mutableIntStateOf(0) } // 0 - поиск, 1 - плеер, 2 - текст, 3 - похожие
-    var isLoading by remember { mutableStateOf(false) }
-    var errorText by remember { mutableStateOf<String?>(null) }
+    var hasPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, requiredPermission) == PackageManager.PERMISSION_GRANTED
+        )
+    }
 
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted -> hasPermission = granted }
+
+    LaunchedEffect(Unit) {
+        if (!hasPermission) permissionLauncher.launch(requiredPermission)
+    }
+
+    var tracks by remember { mutableStateOf<List<LocalTrack>>(emptyList()) }
+    var currentIndex by remember { mutableIntStateOf(-1) }
     var isPlaying by remember { mutableStateOf(false) }
-    var position by remember { mutableLongStateOf(0L) }
+    var currentPosition by remember { mutableLongStateOf(0L) }
     var duration by remember { mutableLongStateOf(0L) }
+    var selectedTab by remember { mutableIntStateOf(1) } // 0 = треки, 1 = плеер, 2 = поиск
+    var searchQuery by remember { mutableStateOf("") }
+    var dominantColor by remember { mutableStateOf(Color(0xFF4A151B)) }
 
-    DisposableEffect(Unit) {
+    val animatedAccent by animateColorAsState(
+        targetValue = dominantColor,
+        animationSpec = tween(durationMillis = 600),
+        label = "accent"
+    )
+
+    // Загрузка локальных треков
+    LaunchedEffect(hasPermission) {
+        if (hasPermission) {
+            tracks = withContext(Dispatchers.IO) { loadLocalTracks(context) }
+        }
+    }
+
+    val currentTrack = tracks.getOrNull(currentIndex)
+
+    // Вытаскиваем цвет обложки для градиента в стиле Poweramp
+    LaunchedEffect(currentTrack?.albumArtUri) {
+        val artUri = currentTrack?.albumArtUri ?: return@LaunchedEffect
+        dominantColor = withContext(Dispatchers.IO) {
+            try {
+                context.contentResolver.openInputStream(artUri)?.use { stream ->
+                    val bitmap = BitmapFactory.decodeStream(stream)
+                    if (bitmap != null) {
+                        val palette = Palette.from(bitmap).generate()
+                        val colorInt = palette.getDarkVibrantColor(
+                            palette.getVibrantColor(
+                                palette.getMutedColor(0xFF2B1014)
+                            )
+                        )
+                        Color(colorInt)
+                    } else Color(0xFF2B1014)
+                } ?: Color(0xFF2B1014)
+            } catch (_: Exception) {
+                Color(0xFF1F1F2E)
+            }
+        }
+    }
+
+    fun playTrackAt(index: Int) {
+        if (index !in tracks.indices) return
+        currentIndex = index
+        val track = tracks[index]
+        player.setMediaItem(MediaItem.fromUri(track.uri))
+        player.prepare()
+        player.play()
+        isPlaying = true
+    }
+
+    // Слушатель состояния плеера
+    DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
             }
 
             override fun onPlaybackStateChanged(state: Int) {
-                if (state == Player.STATE_READY) {
-                    duration = player.duration.coerceAtLeast(0L)
+                if (state == Player.STATE_ENDED && tracks.isNotEmpty()) {
+                    playTrackAt((currentIndex + 1) % tracks.size)
                 }
             }
         }
         player.addListener(listener)
-        onDispose {
-            player.removeListener(listener)
-            player.release()
-        }
+        onDispose { player.removeListener(listener) }
     }
 
-    LaunchedEffect(isPlaying) {
-        while (isPlaying) {
-            position = player.currentPosition.coerceAtLeast(0L)
+    // Обновление прогресса
+    LaunchedEffect(isPlaying, currentIndex) {
+        while (true) {
+            currentPosition = player.currentPosition.coerceAtLeast(0L)
+            duration = player.duration.coerceAtLeast(currentTrack?.durationMs ?: 0L)
             delay(300)
         }
     }
 
-    fun doSearch() {
-        val q = searchQuery.trim()
-        if (q.isEmpty()) return
-        focusManager.clearFocus()
-        activeTab = 0
-        isLoading = true
-        errorText = null
-        scope.launch {
-            try {
-                val results = withContext(Dispatchers.IO) { searchYouTube(q) }
-                searchResults = results
-                if (results.isEmpty()) errorText = "ничего не нашлось"
-            } catch (e: Exception) {
-                errorText = "ошибка поиска: ${e.message}"
-            } finally {
-                isLoading = false
-            }
-        }
-    }
-
-    fun playTrack(track: Track) {
-        currentTrack = track
-        activeTab = 1
-        isLoading = true
-        errorText = null
-        lyrics = "ищу текст..."
-        scope.launch {
-            try {
-                val data = withContext(Dispatchers.IO) {
-                    val info = StreamInfo.getInfo(ServiceList.YouTube, track.url)
-                    val audioUrl = info.audioStreams
-                        .maxByOrNull { it.averageBitrate }
-                        ?.content ?: throw Exception("аудиопоток не найден")
-
-                    val related = info.relatedItems
-                        .filterIsInstance<StreamInfoItem>()
-                        .take(15)
-                        .map {
-                            Track(
-                                title = it.name,
-                                artist = it.uploaderName ?: "",
-                                url = it.url,
-                                coverUrl = it.thumbnails.lastOrNull()?.url ?: ""
-                            )
-                        }
-                    Pair(audioUrl, related)
-                }
-
-                player.setMediaItem(MediaItem.fromUri(data.first))
-                player.prepare()
-                player.play()
-                relatedTracks = data.second
-                isLoading = false
-
-                // подтягиваем текст в фоне
-                val foundLyrics = withContext(Dispatchers.IO) {
-                    fetchLyrics(track.title)
-                }
-                lyrics = foundLyrics
-            } catch (e: Exception) {
-                errorText = "не удалось включить: ${e.message}"
-                isLoading = false
-            }
-        }
-    }
-
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .padding(horizontal = 16.dp, vertical = 12.dp)
-    ) {
-        // строка поиска
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = { searchQuery = it },
-            placeholder = { Text("поиск трека или артиста", color = Color(0xFF7A7A8C)) },
-            singleLine = true,
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth(),
-            trailingIcon = {
-                IconButton(onClick = { doSearch() }) {
-                    Icon(Icons.Rounded.Search, contentDescription = "найти", tint = Color.White)
-                }
-            },
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions = KeyboardActions(onSearch = { doSearch() })
-        )
-
-        Spacer(modifier = Modifier.height(10.dp))
-
-        // вкладки
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            listOf("поиск", "плеер", "текст", "похожие").forEachIndexed { index, title ->
-                FilterChip(
-                    selected = activeTab == index,
-                    onClick = { activeTab = index },
-                    label = { Text(title, fontSize = 12.sp) },
-                    modifier = Modifier.weight(1f)
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(
+                        animatedAccent.copy(alpha = 0.85f),
+                        animatedAccent.copy(alpha = 0.35f),
+                        Color(0xFF0A0A0D),
+                        Color.Black
+                    )
                 )
-            }
-        }
-
-        if (isLoading) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
-        }
-
-        errorText?.let {
-            Text(
-                text = it,
-                color = Color(0xFFFF6B6B),
-                fontSize = 13.sp,
-                modifier = Modifier.padding(vertical = 6.dp)
             )
-        }
-
-        Spacer(modifier = Modifier.height(8.dp))
-
-        // основной контент
-        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            when (activeTab) {
-                0 -> TrackList(tracks = searchResults, onClick = { playTrack(it) })
-                1 -> PlayerView(
-                    track = currentTrack,
-                    isPlaying = isPlaying,
-                    position = position,
-                    duration = duration,
-                    onPlayPause = { if (isPlaying) player.pause() else player.play() },
-                    onSeek = { frac ->
-                        val newPos = (frac * duration).toLong()
-                        position = newPos
-                        player.seekTo(newPos)
-                    }
+    ) {
+        if (!hasPermission) {
+            Column(
+                modifier = Modifier.fillMaxSize().padding(32.dp),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    "нужен доступ к музыке",
+                    color = Color.White,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold
                 )
-                2 -> {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
-                            .padding(8.dp)
-                    ) {
-                        Text(
-                            text = lyrics,
-                            color = Color(0xFFE0E0EA),
-                            fontSize = 16.sp,
-                            lineHeight = 26.sp
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    "чтобы найти скачанные треки на телефоне",
+                    color = Color.White.copy(alpha = 0.65f),
+                    fontSize = 14.sp
+                )
+                Spacer(Modifier.height(24.dp))
+                OutlinedButton(
+                    onClick = { permissionLauncher.launch(requiredPermission) },
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.5f)),
+                    shape = CircleShape
+                ) {
+                    Text("разрешить", color = Color.White)
+                }
+            }
+        } else {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Box(modifier = Modifier.weight(1f)) {
+                    when (selectedTab) {
+                        0 -> TrackListScreen(
+                            tracks = tracks,
+                            currentTrackId = currentTrack?.id,
+                            onTrackClick = { idx ->
+                                playTrackAt(idx)
+                                selectedTab = 1
+                            }
+                        )
+                        1 -> NowPlayingScreen(
+                            track = currentTrack,
+                            isPlaying = isPlaying,
+                            positionMs = currentPosition,
+                            durationMs = duration,
+                            onPlayPause = {
+                                if (currentTrack == null && tracks.isNotEmpty()) {
+                                    playTrackAt(0)
+                                } else if (player.isPlaying) {
+                                    player.pause()
+                                } else {
+                                    player.play()
+                                }
+                            },
+                            onNext = {
+                                if (tracks.isNotEmpty()) playTrackAt((currentIndex + 1) % tracks.size)
+                            },
+                            onPrev = {
+                                if (tracks.isNotEmpty()) {
+                                    val prev = if (currentIndex - 1 < 0) tracks.lastIndex else currentIndex - 1
+                                    playTrackAt(prev)
+                                }
+                            },
+                            onSeek = { pos -> player.seekTo(pos) }
+                        )
+                        2 -> SearchScreen(
+                            tracks = tracks,
+                            query = searchQuery,
+                            onQueryChange = { searchQuery = it },
+                            onTrackClick = { track ->
+                                val idx = tracks.indexOfFirst { it.id == track.id }
+                                if (idx >= 0) {
+                                    playTrackAt(idx)
+                                    selectedTab = 1
+                                }
+                            }
                         )
                     }
                 }
-                3 -> TrackList(tracks = relatedTracks, onClick = { playTrack(it) })
-            }
-        }
-    }
-}
 
-@Composable
-fun TrackList(tracks: List<Track>, onClick: (Track) -> Unit) {
-    if (tracks.isEmpty()) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text("пока пусто", color = Color(0xFF6A6A7A))
-        }
-        return
-    }
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        items(tracks) { track ->
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0xFF181820))
-                    .clickable { onClick(track) }
-                    .padding(10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                AsyncImage(
-                    model = track.coverUrl,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
+                // Нижняя стеклянная панель навигации в стиле Poweramp
+                Row(
                     modifier = Modifier
-                        .size(52.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color(0xFF252532))
-                )
-                Spacer(modifier = Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = track.title,
-                        color = Color.White,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = track.artist,
-                        color = Color(0xFF8A8A9E),
-                        fontSize = 13.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp, vertical = 16.dp)
+                        .clip(RoundedCornerShape(32.dp))
+                        .background(Color.White.copy(alpha = 0.08f))
+                        .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(32.dp))
+                        .padding(vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    BottomNavItem(Icons.Rounded.QueueMusic, "треки", selectedTab == 0) { selectedTab = 0 }
+                    BottomNavItem(Icons.Rounded.GraphicEq, "плеер", selectedTab == 1) { selectedTab = 1 }
+                    BottomNavItem(Icons.Rounded.Search, "поиск", selectedTab == 2) { selectedTab = 2 }
                 }
             }
         }
@@ -376,136 +303,222 @@ fun TrackList(tracks: List<Track>, onClick: (Track) -> Unit) {
 }
 
 @Composable
-fun PlayerView(
-    track: Track?,
-    isPlaying: Boolean,
-    position: Long,
-    duration: Long,
-    onPlayPause: () -> Unit,
-    onSeek: (Float) -> Unit
+fun BottomNavItem(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
 ) {
-    if (track == null) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text("найди и включи любой трек", color = Color(0xFF6A6A7A))
-        }
-        return
-    }
-
+    val tint = if (selected) Color.White else Color.White.copy(alpha = 0.45f)
     Column(
-        modifier = Modifier.fillMaxSize().padding(top = 16.dp),
+        modifier = Modifier
+            .clip(RoundedCornerShape(20.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 18.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(22.dp))
+        Spacer(Modifier.height(2.dp))
+        Text(
+            label,
+            color = tint,
+            fontSize = 11.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+        )
+    }
+}
+
+@Composable
+fun NowPlayingScreen(
+    track: LocalTrack?,
+    isPlaying: Boolean,
+    positionMs: Long,
+    durationMs: Long,
+    onPlayPause: () -> Unit,
+    onNext: () -> Unit,
+    onPrev: () -> Unit,
+    onSeek: (Long) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 24.dp, vertical = 20.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceBetween
     ) {
+        Spacer(Modifier.height(16.dp))
+
+        // Крупная обложка с мягкой рамкой
         Box(
             modifier = Modifier
-                .fillMaxWidth(0.88f)
+                .fillMaxWidth()
                 .aspectRatio(1f)
                 .clip(RoundedCornerShape(24.dp))
-                .background(Color(0xFF181820)),
+                .background(Color.White.copy(alpha = 0.07f))
+                .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(24.dp)),
             contentAlignment = Alignment.Center
         ) {
-            if (track.coverUrl.isNotEmpty()) {
+            if (track != null) {
                 AsyncImage(
-                    model = track.coverUrl,
-                    contentDescription = null,
+                    model = track.albumArtUri,
+                    contentDescription = "обложка",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
                 )
             } else {
-                Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = Color(0xFF4A4A5A), modifier = Modifier.size(64.dp))
+                Icon(
+                    Icons.Rounded.MusicNote,
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.25f),
+                    modifier = Modifier.size(84.dp)
+                )
             }
         }
 
         Column(modifier = Modifier.fillMaxWidth()) {
+            // Название и исполнитель
             Text(
-                text = track.title,
+                text = track?.title ?: "выбери трек",
                 color = Color.White,
-                fontSize = 20.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 2,
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Spacer(modifier = Modifier.height(4.dp))
+            Spacer(Modifier.height(4.dp))
             Text(
-                text = track.artist,
-                color = Color(0xFF8A8A9E),
+                text = track?.artist ?: "локальная библиотека",
+                color = Color.White.copy(alpha = 0.6f),
                 fontSize = 15.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Spacer(modifier = Modifier.height(16.dp))
+
+            Spacer(Modifier.height(22.dp))
+
+            // Тонкий ползунок
+            val safeDuration = durationMs.coerceAtLeast(1L)
             Slider(
-                value = if (duration > 0) position.toFloat() / duration.toFloat() else 0f,
-                onValueChange = onSeek
+                value = positionMs.coerceIn(0L, safeDuration).toFloat(),
+                onValueChange = { onSeek(it.toLong()) },
+                valueRange = 0f..safeDuration.toFloat(),
+                colors = SliderDefaults.colors(
+                    thumbColor = Color.White,
+                    activeTrackColor = Color.White,
+                    inactiveTrackColor = Color.White.copy(alpha = 0.22f)
+                ),
+                modifier = Modifier.fillMaxWidth()
             )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(formatTime(position), color = Color(0xFF8A8A9E), fontSize = 12.sp)
-                Text(formatTime(duration), color = Color(0xFF8A8A9E), fontSize = 12.sp)
+                Text(
+                    formatTime(positionMs),
+                    color = Color.White.copy(alpha = 0.55f),
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+                Text(
+                    formatTime(durationMs),
+                    color = Color.White.copy(alpha = 0.55f),
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace
+                )
             }
-            Spacer(modifier = Modifier.height(16.dp))
-            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                FilledIconButton(
-                    onClick = onPlayPause,
-                    modifier = Modifier.size(68.dp)
+
+            Spacer(Modifier.height(24.dp))
+
+            // Круглые контурные кнопки управления в стиле Poweramp
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(56.dp)
+                        .clip(CircleShape)
+                        .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape)
+                        .clickable { onPrev() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Rounded.SkipPrevious, null, tint = Color.White, modifier = Modifier.size(28.dp))
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(76.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.14f))
+                        .border(1.5.dp, Color.White.copy(alpha = 0.7f), CircleShape)
+                        .clickable { onPlayPause() },
+                    contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                         contentDescription = null,
-                        modifier = Modifier.size(34.dp)
+                        tint = Color.White,
+                        modifier = Modifier.size(40.dp)
                     )
                 }
+
+                Box(
+                    modifier = Modifier
+                        .size(56.dp)
+                        .clip(CircleShape)
+                        .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape)
+                        .clickable { onNext() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Rounded.SkipNext, null, tint = Color.White, modifier = Modifier.size(28.dp))
+                }
             }
-            Spacer(modifier = Modifier.height(12.dp))
         }
     }
 }
 
-private fun searchYouTube(query: String): List<Track> {
-    val extractor = ServiceList.YouTube.getSearchExtractor(query)
-    extractor.fetchPage()
-    return extractor.initialPage.items
-        .filterIsInstance<StreamInfoItem>()
-        .take(20)
-        .map {
-            Track(
-                title = it.name,
-                artist = it.uploaderName ?: "",
-                url = it.url,
-                coverUrl = it.thumbnails.lastOrNull()?.url ?: ""
-            )
-        }
-}
-
-private fun fetchLyrics(rawTitle: String): String {
-    return try {
-        val cleaned = rawTitle
-            .replace(Regex("\\(.*?\\)|\\[.*?\\]"), "")
-            .replace(Regex("(?i)official|video|audio|lyrics|клип|премьера|hd|4k"), "")
-            .trim()
-        val encoded = URLEncoder.encode(cleaned, "UTF-8")
-        val client = OkHttpClient()
-        val req = okhttp3.Request.Builder()
-            .url("https://lrclib.net/api/search?q=$encoded")
-            .header("User-Agent", "MyMusicPlayer/1.0")
-            .build()
-        val resp = client.newCall(req).execute()
-        val body = resp.body?.string() ?: return "текст не найден"
-        val arr = JSONArray(body)
-        if (arr.length() == 0) return "текст не найден"
-        val obj = arr.getJSONObject(0)
-        val plain = obj.optString("plainLyrics", "")
-        if (plain.isNotBlank()) plain else "текст не найден"
-    } catch (_: Exception) {
-        "не удалось загрузить текст"
-    }
-}
-
-private fun formatTime(ms: Long): String {
-    val totalSeconds = ms / 1000
-    val minutes = totalSeconds / 60
-    val seconds = totalSeconds % 60
-    return "%d:%02d".format(minutes, seconds)
-}
+@Composable
+fun TrackListScreen(
+    tracks: List<LocalTrack>,
+    currentTrackId: Long?,
+    onTrackClick: (Int) -> Unit
+) {
+    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 20.dp)) {
+        Text(
+            "треки (${tracks.size})",
+            color = Color.White,
+            fontSize = 26.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 12.dp)
+        )
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            itemsIndexed(tracks) { index, track ->
+                val isCurrent = track.id == currentTrackId
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(
+                            if (isCurrent) Color.White.copy(alpha = 0.14f)
+                            else Color.White.copy(alpha = 0.05f)
+                        )
+                        .border(
+                            1.dp,
+                            if (isCurrent) Color.White.copy(alpha = 0.35f) else Color.Transparent,
+                            RoundedCornerShape(16.dp)
+                        )
+                        .clickable { onTrackClick(index) }
+                        .padding(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    AsyncImage(
+                        model = track.albumArtUri,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(50.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color.White.copy(alpha = 0.1f))
+                    )
+                    Spacer(Modifier.wi
